@@ -24,9 +24,10 @@ const ASKER = 9_400_001;
 function task(env: TestEnv, o: { id: string; kind?: string; priority?: number; slots?: number }): void {
   const kind = o.kind ?? "lead-research";
   const review = kind === "finding-review";
+  const nowIso = env.ctx.now().toISOString();
   env.ctx.db.prepare(`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, priority, points_basis, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at)
-    VALUES (?, ?, 't', 's', 1, 'general', 'T1', ?, ?, 'by-outcome', 'open', 1, ?, 1, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-    .run(o.id, kind, o.slots ?? 6, o.priority ?? (review ? 0 : 90), review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, JSON.stringify([ASKER]), review ? "low" : null);
+    VALUES (?, ?, 't', 's', 1, 'general', 'T1', ?, ?, 'by-outcome', 'open', 1, ?, 1, ?, ?, ?, ?)`)
+    .run(o.id, kind, o.slots ?? 6, o.priority ?? (review ? 0 : 90), review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, JSON.stringify([ASKER]), review ? "low" : null, nowIso, nowIso);
 }
 
 /** Only the tasks a test creates are open (the fixture's own tasks are retired). */
@@ -99,7 +100,7 @@ const SEVERAL_HOLDERS = { single_answer_kinds: [] };
 
 describe("the repository policy (dispatch-5)", () => {
   it("retires answered questions on merge and does not re-offer after already-reported, premise-doubtful or out-of-scope", () => {
-    expect(POLICY.dispatch).toMatchObject({ version: "dispatch-12", answered_retire_after: 0, no_reoffer_release_reasons: ["already-reported", "premise-doubtful", "out-of-scope"] });
+    expect(POLICY.dispatch).toMatchObject({ version: "dispatch-13", answered_retire_after: 0, no_reoffer_release_reasons: ["already-reported", "premise-doubtful", "out-of-scope"] });
   });
 });
 
@@ -381,7 +382,7 @@ describe("3. retiring an answered question", () => {
 
 describe("3b. a question with no linked answer that enough people released as already-reported (dispatch-9, issue 5301)", () => {
   it("the repository policy retires it after two different people", () => {
-    expect(POLICY.dispatch).toMatchObject({ version: "dispatch-12", already_reported_retire_after: 2 });
+    expect(POLICY.dispatch).toMatchObject({ version: "dispatch-13", already_reported_retire_after: 2 });
   });
 
   it("is retired by the second person's release, not by one person releasing twice; next-task and a claim no longer issue it", async () => {

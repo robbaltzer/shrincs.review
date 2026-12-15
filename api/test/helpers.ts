@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
+import { signInternal } from "@shrincs/checker/internal-hmac";
 import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
@@ -11,6 +12,7 @@ import { defaultConfig, type ApiConfig } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
 import { setSqliteDiagnostics, type SqliteDiagnostics } from "../src/sqlite-diagnostics.ts";
 import type { DeviceFlowPoll, DeviceFlowStart, GitHubClient, Viewer } from "../src/github.ts";
+import type { PullReader } from "../src/pr-reconcile.ts";
 import { hmacHex } from "../src/util.ts";
 
 export const FIXTURE = resolve(import.meta.dirname, "fixtures", "repo");
@@ -30,6 +32,11 @@ if (POLICY.strata?.synthesis) POLICY.strata.synthesis.auto_dispatch_digests = fa
 // api/test/new-account.test.ts checks the shipped values and the allowance against the policy file itself.
 (POLICY.tiers as unknown as { entry_bar: { account_age_days: number } }).entry_bar.account_age_days = 90;
 delete (POLICY.tiers as { new_account?: unknown }).new_account;
+// Keep the 2-hour question anti-snipe delay and 24-hour same-task re-pick cooldown off in the shared test fixture so
+// fast unit tests can claim/release/re-claim in milliseconds; api/test/issue-selection.test.ts checks the shipped
+// policy values directly against REAL_ROOT and exercises both rules end-to-end.
+(POLICY.dispatch as Record<string, unknown>).question_pick_delay_minutes = 0;
+POLICY.leases.pick_cooldown_hours_same_task = 0;
 
 /**
  * The pre-launch values (tiers-1, leases-1, quorum-1) that the older lease tests were written against. ADR 0032
@@ -196,7 +203,7 @@ function getRealRepo(): RepoContent {
   return (cachedRealRepo = loadRepo(REAL_ROOT));
 }
 
-export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
+export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; pullReader?: PullReader; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
@@ -238,6 +245,7 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     policy: opts.policy ?? structuredClone(POLICY),
     ...(repoRoot === REAL_ROOT ? { repo: getRealRepo(), skipStartupImport } : {}),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
+    ...(opts.pullReader ? { pullReader: opts.pullReader } : {}),
     ...(opts.console ? { console: opts.console } : {}),
   });
   const env: TestEnv = {
@@ -264,14 +272,15 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
       return r.access_token;
     },
     async internal(path, body, o = {}) {
+      const method = o.method ?? "POST";
       const raw = body === undefined ? "" : JSON.stringify(body);
       const ts = String(o.ts ?? Math.floor(clock.now().getTime() / 1000));
       const delivery = o.delivery ?? randomUUID();
-      const sig = `sha256=${hmacHex(o.key ?? hmacKey, `${ts}.${delivery}.${raw}`)}`;
+      const hdrs = signInternal(o.key ?? hmacKey, ts, delivery, raw, { method, pathWithQuery: path });
       return app.app.request(path, {
-        method: o.method ?? "POST",
-        headers: { "x-shrincs-timestamp": ts, "x-shrincs-delivery": delivery, "x-shrincs-signature-256": sig, "content-type": "application/json" },
-        body: (o.method ?? "POST") === "GET" ? undefined : raw,
+        method,
+        headers: { ...hdrs, "content-type": "application/json" },
+        body: method === "GET" ? undefined : raw,
       });
     },
     async browserSignIn(id, login) {

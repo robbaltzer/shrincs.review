@@ -1,6 +1,6 @@
 // Points (01 §9.1–9.3, REQ-901–909, policy/points.yaml). Pure: outcomes in, ledger entry drafts out.
 // All amounts are integer centipoints. The API assigns seq/time and appends; nothing is edited (REQ-903).
-import { classifyReviews, deriveFinding, deriveNodeStatus, isAmnestyPromotedGraveyard, nodeAcceptedAt, nodeDecisionOutcome, supersessions, type CountedReview, type DeriveContext, type FindingOutcome } from "./derive.ts";
+import { acceptanceInstant, classifyReviews, deriveFinding, deriveNodeStatus, isAmnestyPromotedGraveyard, nodeAcceptedAt, nodeDecisionOutcome, supersessions, type CountedReview, type DeriveContext, type FindingOutcome } from "./derive.ts";
 import {
   buildLocusIndex,
   classifyRecordMission,
@@ -480,7 +480,7 @@ export const BREADTH_BONUS_EVENT = "breadth-bonus";
  * hand-posted entry under one of them is treated like any other posted entry of that event.
  */
 export const OBJECT_POINT_EVENTS: readonly string[] = [
-  "graph-accepted", "null-result-accepted", "failed-refutation-accepted", "vectors-accepted", "adapter-accepted", "explainer-approved",
+  "graph-accepted", "null-result-accepted", "failed-refutation-accepted", "proof-accepted", "vectors-accepted", "adapter-accepted", "explainer-approved",
   "web-digest-accepted", "web-topic-accepted", "object-review-matched", "object-review-mismatched", "object-rejected",
   "bug-report-accepted", "breadth-bonus",
 ];
@@ -508,8 +508,7 @@ export const REVIEWED_GRAVEYARD_KINDS: readonly string[] = ["null-result", "fail
  * Object reviews whose verdict agrees with the decided outcome of the object they review, one per reviewer and
  * object (owner decision 2026-12-12).
  */
-export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext): MatchedObjectReview[] {
-  const sup = supersessions(repo, ctx);
+export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext, sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx)): MatchedObjectReview[] {
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = bySubject.get(r.data.subject);
@@ -548,8 +547,7 @@ export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext): Mat
  * Object reviews that took the losing side on a decided non-amnesty object (and posted no matching review on the
  * winning side), one per reviewer and object.
  */
-export function mismatchedObjectReviews(repo: RepoContent, ctx: DeriveContext): MatchedObjectReview[] {
-  const sup = supersessions(repo, ctx);
+export function mismatchedObjectReviews(repo: RepoContent, ctx: DeriveContext, sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx)): MatchedObjectReview[] {
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = bySubject.get(r.data.subject);
@@ -587,8 +585,7 @@ export function mismatchedObjectReviews(repo: RepoContent, ctx: DeriveContext): 
 }
 
 /** Quorum-rejected non-amnesty objects (curated nodes, deliverables, and graveyard claims) and their authors. */
-export function rejectedObjects(repo: RepoContent, ctx: DeriveContext): { subject: string; authors: number[] }[] {
-  const sup = supersessions(repo, ctx);
+export function rejectedObjects(repo: RepoContent, ctx: DeriveContext, sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx)): { subject: string; authors: number[] }[] {
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = bySubject.get(r.data.subject);
@@ -646,13 +643,47 @@ function cleanAuthors(a: unknown): number[] {
 }
 
 /**
- * Accepted curated nodes and deliverables in a repo, in settlement order (acceptance instant, then ID). "Accepted"
- * is the published derived status (`deriveNodeStatus`: counted object reviews and the ADR 0035 designation);
- * deprecated or superseded nodes are not accepted. Proofs (`PRF-`) are left out: their REQ-908 rule (checker
- * verdict plus statement-check quorum) is not what `deriveNodeStatus` evaluates.
+ * When a `PRF-*` proof is accepted under REQ-908: either an accepting maintainer decision or a `prover_verified`
+ * designation paired with `statement_check_quorum` counted supporting statement-check reviews. Deprecated or
+ * superseded proofs are never accepted. Returns the earliest qualifying acceptance instant, or undefined.
  */
-export function acceptedObjects(repo: RepoContent, ctx: DeriveContext): AcceptedObject[] {
-  const sup = supersessions(repo, ctx);
+function proofAcceptedAt(
+  n: RecordFile<CommonFrontMatter>,
+  reviews: RecordFile<ReviewFrontMatter>[],
+  ctx: DeriveContext,
+  supersededBy: readonly string[] | undefined,
+  decisions: RepoContent["decisions"],
+): string | undefined {
+  const id = n.data.id;
+  if (typeof id !== "string" || n.data.deprecated === true || (supersededBy?.length ?? 0) > 0) return undefined;
+  const dec = nodeDecisionOutcome(id, decisions);
+  if (dec && dec.status !== "accepted") return undefined;
+  const candidates: string[] = [];
+  if (dec?.status === "accepted" && dec.at) candidates.push(acceptanceInstant(String(dec.at)));
+  const des = ctx.designation?.(id);
+  if (des?.prover_verified === true) {
+    const statementQuorumKey = (ctx.policy.quorum.deliverables as { statement_check_quorum?: string }).statement_check_quorum ?? "medium";
+    const statementNeed = ctx.policy.quorum.quorum[statementQuorumKey] ?? 2;
+    const round = reviews.length > 0 ? Math.max(...reviews.map((r) => r.data.review_round ?? 1)) : 1;
+    const supporting = classifyReviews(id, cleanAuthors(n.data.authors), reviews, round, ctx)
+      .filter((r) => r.counted && OBJECT_SUPPORT.has(String(r.verdict ?? "")))
+      .sort((a, b) => acceptanceInstant(String(a.created ?? "")).localeCompare(acceptanceInstant(String(b.created ?? ""))));
+    if (supporting.length >= statementNeed) {
+      const nthAt = acceptanceInstant(String(supporting[statementNeed - 1]?.created ?? ""));
+      const proverAt = acceptanceInstant(String(des.accepted_since ?? des.at));
+      candidates.push(proverAt > nthAt ? proverAt : nthAt);
+    }
+  }
+  return candidates.sort()[0];
+}
+
+/**
+ * Accepted curated nodes and deliverables in a repo, in settlement order (acceptance instant, then ID). "Accepted"
+ * is the published derived status (`deriveNodeStatus`: counted object reviews and the ADR 0035 designation) for
+ * curated nodes and deliverables, and REQ-908 acceptance (`proofAcceptedAt`: accepting decision, or `prover_verified`
+ * designation plus `statement_check_quorum`) for `PRF-*` proofs. Deprecated or superseded nodes are not accepted.
+ */
+export function acceptedObjects(repo: RepoContent, ctx: DeriveContext, sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx)): AcceptedObject[] {
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = bySubject.get(r.data.subject);
@@ -675,7 +706,12 @@ export function acceptedObjects(repo: RepoContent, ctx: DeriveContext): Accepted
   for (const n of repo.nodes) {
     const prefix = String(n.data.id ?? "").split("-")[0] ?? "";
     if (GRAPH_NODE_PREFIXES.includes(prefix)) consider(n, "graph-accepted", Array.isArray(n.data.links) ? n.data.links.length : 0);
-    else consider(n, prefix === "TVS" ? "vectors-accepted" : prefix === "ADP" ? "adapter-accepted" : prefix === "EXP" ? "explainer-approved" : prefix === "DIG" ? "web-digest-accepted" : prefix === "TOP" ? "web-topic-accepted" : undefined);
+    else if (prefix === "PRF") {
+      const id = n.data.id;
+      const at = proofAcceptedAt(n, bySubject.get(id) ?? [], ctx, sup.get(id), repo.decisions);
+      const authors = cleanAuthors(n.data.authors);
+      if (at && authors.length > 0) out.push({ subject: id, event: "proof-accepted", authors, at, day: at.slice(0, 10) });
+    } else consider(n, prefix === "TVS" ? "vectors-accepted" : prefix === "ADP" ? "adapter-accepted" : prefix === "EXP" ? "explainer-approved" : prefix === "DIG" ? "web-digest-accepted" : prefix === "TOP" ? "web-topic-accepted" : undefined);
   }
   for (const g of repo.graveyard) {
     consider(g as RecordFile<CommonFrontMatter>, g.data.kind === "null-result" ? "null-result-accepted" : g.data.kind === "failed-refutation" ? "failed-refutation-accepted" : undefined);
@@ -684,7 +720,7 @@ export function acceptedObjects(repo: RepoContent, ctx: DeriveContext): Accepted
 }
 
 const DELIVERABLE_KIND: Record<string, DeliverableInput["kind"]> = {
-  "null-result-accepted": "null-result", "failed-refutation-accepted": "failed-refutation", "vectors-accepted": "vectors",
+  "null-result-accepted": "null-result", "failed-refutation-accepted": "failed-refutation", "proof-accepted": "proof", "vectors-accepted": "vectors",
   "adapter-accepted": "adapter", "explainer-approved": "explainer", "web-digest-accepted": "web-digest", "web-topic-accepted": "web-topic",
 };
 
@@ -703,6 +739,7 @@ export function breadthBonusPoints(
   findingOutcomes?: readonly FindingOutcome[],
   acceptedProofSubjects?: ReadonlySet<string>,
   objectClass?: ReadonlyMap<string, MissionClassification>,
+  sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx),
 ): LedgerDraft[] {
   const cfg = pp.breadth_bonus;
   if (!cfg) return [];
@@ -718,6 +755,7 @@ export function breadthBonusPoints(
   };
 
   let fallbackRecordById: Map<string, RecordFile<CommonFrontMatter>> | undefined;
+  const countedSubjects = new Set<string>();
   for (const a of accepted) {
     if (a.event === "null-result-accepted" || a.event === "failed-refutation-accepted") continue;
     if (a.event === "graph-accepted" && cfg.include_graph_nodes === false) continue;
@@ -748,11 +786,13 @@ export function breadthBonusPoints(
     }
     if (objCls.missionTier === "deprioritized") continue;
     const st = objectStrata.get(a.subject) ?? objCls.stratum;
+    countedSubjects.add(a.subject);
     for (const author of a.authors) addOutput(author, st);
   }
 
   // Accepted REQ-908 `PRF-*` proofs (`policy/points.yaml` lists proofs as eligible breadth outputs, issue #29120).
-  const sup = supersessions(repo, ctx);
+  // Skip proofs already counted via `accepted` (`proof-accepted`) to avoid double-counting while still honoring
+  // pre-existing `acceptedProofSubjects` (e.g. `proof-recheck-accepted` ledger rows).
   const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = reviewsBySubject.get(r.data.subject);
@@ -763,7 +803,7 @@ export function breadthBonusPoints(
   const statementNeed = ctx.policy.quorum.quorum[statementQuorumKey] ?? 2;
   for (const n of repo.nodes) {
     const id = n.data.id;
-    if (typeof id !== "string" || !id.startsWith("PRF-") || n.data.deprecated === true || (sup.get(id)?.length ?? 0) > 0) continue;
+    if (typeof id !== "string" || !id.startsWith("PRF-") || countedSubjects.has(id) || n.data.deprecated === true || (sup.get(id)?.length ?? 0) > 0) continue;
     const dec = nodeDecisionOutcome(id, repo.decisions);
     if (dec && dec.status !== "accepted") continue;
     let isAcceptedProof = Boolean(acceptedProofSubjects?.has(id) || dec?.status === "accepted");
@@ -857,6 +897,8 @@ export function breadthBonusPoints(
 export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPolicy, facts: ObjectPointsFacts = {}): LedgerDraft[] {
   const sp = strataPolicy(ctx.policy);
   const locusIndex = buildLocusIndex(repo, sp);
+  // One supersession map for every helper below (each would otherwise derive it again).
+  const sup = supersessions(repo, ctx);
   const recordById = new Map<string, RecordFile<CommonFrontMatter>>();
   for (const n of repo.nodes) if (typeof n.data.id === "string") recordById.set(n.data.id, n);
   for (const g of repo.graveyard) if (typeof g.data.id === "string") recordById.set(g.data.id, g as RecordFile<CommonFrontMatter>);
@@ -882,7 +924,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
     );
   };
 
-  const accepted = acceptedObjects(repo, ctx);
+  const accepted = acceptedObjects(repo, ctx, sup);
   const objectClass = new Map<string, MissionClassification>();
   const objectStrata = new Map<string, Stratum>();
   for (const a of accepted) {
@@ -953,16 +995,16 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
         usedFailedRefToday.set(key, already + pay);
         if (pay > 0) out.push({ person, centipoints: pay, event: "failed-refutation-accepted", subject: a.subject, policy_version: pp.version });
       });
-    } else if (kind === "vectors" || kind === "adapter") {
+    } else if (kind === "vectors" || kind === "adapter" || kind === "proof") {
       // REQ-904: the amount fixed at lease time when the lease locked one. A lease on a `by-outcome` task (or no
-      // lease) fixed nothing; then the policy's by-outcome amount applies, scaled by mission tier and capped at
-      // deliverable_daily_cap per contributor per UTC acceptance day (points-9).
+      // lease) fixed nothing; then the policy's by-outcome amount (or deliverable_range[0] for proofs) applies,
+      // scaled by mission tier and capped at deliverable_daily_cap per contributor per UTC acceptance day (points-9).
       const locked = facts.pointsLocked?.(a.subject);
       if (typeof locked === "number") {
         out.push(...deliverablePoints({ kind, subject: a.subject, authors: a.authors, points_locked: locked }, pp));
         continue;
       }
-      const byOutcome = kind === "vectors" ? pp.vectors_by_outcome : pp.adapter_by_outcome;
+      const byOutcome = kind === "vectors" ? pp.vectors_by_outcome : kind === "adapter" ? pp.adapter_by_outcome : pp.deliverable_range[0];
       if (typeof byOutcome !== "number") continue;
       const [lo, hi] = pp.deliverable_range;
       const baseCp = Math.min(hi, Math.max(lo, byOutcome));
@@ -1021,7 +1063,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
   const rejPen = pp.object_rejected_penalty;
   const rejectedDrafts: LedgerDraft[] = [];
   if (rejPen) {
-    for (const rej of rejectedObjects(repo, ctx)) {
+    for (const rej of rejectedObjects(repo, ctx, sup)) {
       const basePen = HIGH_EFFORT_DELIVERABLE_RE.test(rej.subject)
         ? (rejPen.deliverable ?? 0)
         : rej.subject.startsWith("GRV-")
@@ -1048,7 +1090,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
   const baseObjReview = pp.review_matched_object ?? 0;
   const mismatchedDrafts: LedgerDraft[] = [];
   if (mismatchObjPenalty < 0 && baseObjReview > 0) {
-    for (const m of mismatchedObjectReviews(repo, ctx)) {
+    for (const m of mismatchedObjectReviews(repo, ctx, sup)) {
       mismatchedDrafts.push({ person: m.reviewer, centipoints: mismatchObjPenalty, event: OBJECT_REVIEW_MISMATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review });
       if (m.outcome === "rejected" && rejPen) {
         rejectedPoolBySubject.set(m.subject, (rejectedPoolBySubject.get(m.subject) ?? 0) + Math.abs(mismatchObjPenalty));
@@ -1066,7 +1108,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
     ? pp.review_matched_deliverable_refute
     : (typeof pp.review_matched_object_refute === "number" && pp.review_matched_object_refute > 0 ? pp.review_matched_object_refute : delivObjReview);
   if (baseObjReview > 0 || delivObjReview > 0 || baseObjRefute > 0 || delivObjRefute > 0) {
-    const matched = matchedObjectReviews(repo, ctx);
+    const matched = matchedObjectReviews(repo, ctx, sup);
     const rejectedBySubject = new Map<string, MatchedObjectReview[]>();
     for (const m of matched) {
       if (m.outcome === "rejected") {
@@ -1118,7 +1160,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
     }
   }
 
-  out.push(...breadthBonusPoints(repo, ctx, pp, accepted, locusIndex, objectStrata, facts.findingOutcomes, facts.acceptedProofSubjects, objectClass));
+  out.push(...breadthBonusPoints(repo, ctx, pp, accepted, locusIndex, objectStrata, facts.findingOutcomes, facts.acceptedProofSubjects, objectClass, sup));
   return out;
 }
 

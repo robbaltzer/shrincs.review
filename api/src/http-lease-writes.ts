@@ -1,14 +1,16 @@
 import { AUTONOMY } from "@shrincs/checker";
-import { Context, Effect, Layer, Schema, Struct } from "effect";
+import { Context, Effect, Layer, Result, Schema, Struct } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup } from "effect/http-api";
+import { SqlClient } from "effect/sql";
 import { attemptSync, checkedOutput } from "./http-boundary.ts";
 import {
-  LeaseRow, claimTask, extend, heartbeat, leaseRow, linkSubmission, nextTask, postNote, release, reserveIds, settleLease, sweepIfStale,
+  LeaseRow, cancelReservation, claimTask, confirmReservation, extend, heartbeat, leaseRow, linkSubmission, needsUnverifiedPrLookup, nextTask, postNote, prNumberFromUrl, release, reserveIds, reserveTask, settleLease, sweepIfStale,
 } from "./leases.ts";
 import { Mutations, mutationErrors as error, type MutationEnv } from "./mutation-boundary.ts";
 import { sourcingDone } from "./replenish.ts";
+import { runSqlSync } from "./sqlite-client.ts";
 import { isSchnitzel } from "./throughput.ts";
-import { notFound } from "./util.ts";
+import { iso, notFound } from "./util.ts";
 
 const params = { id: LeaseRow.fields.id };
 const strings = Schema.Array(Schema.String);
@@ -82,12 +84,62 @@ const submission = Schema.Struct({
   guardrail_encountered: Schema.optionalKey(Schema.Boolean), guardrail_note: optionalText,
 });
 const reservation = Schema.Struct({ ids: strings, lease: Schema.NullOr(Schema.String) });
+const taskReservation = Schema.Struct({
+  status: Schema.Literal("reserved"),
+  reservation_id: Schema.String,
+  task_id: Schema.String,
+  holder: Schema.Int,
+  holder_login: Schema.String,
+  created_at: Schema.String,
+  expires_at: Schema.String,
+  ttl_seconds: Schema.Int,
+  will_promote_from_backlog: Schema.Boolean,
+  claim_command: Schema.String,
+});
+const cancelledReservation = Schema.Struct({
+  reservation_id: Schema.String,
+  state: Schema.Literal("cancelled"),
+});
 
 /** Protocol aliases are part of the contract; the transaction owns precedence and holder checks. */
 export const api = HttpApi.make("LeaseWrites").add(HttpApiGroup.make("leaseWrites").add(
   Endpoint.post("next", "/api/v1/leases/next", { payload: Schema.Struct(dispatch), success: packet, error }),
   Endpoint.post("claim", "/api/v1/leases/claim", {
-    payload: Schema.Struct({ ...dispatch, task: optionalText, task_id: optionalText }), success: packet, error,
+    payload: Schema.Struct({
+      ...dispatch,
+      task: optionalText,
+      task_id: optionalText,
+      include_alternatives: Schema.optionalKey(Schema.Boolean),
+    }),
+    success: packet,
+    error,
+  }),
+  Endpoint.post("reserveTask", "/api/v1/leases/reserve", {
+    payload: Schema.Struct({
+      task: optionalText,
+      task_id: optionalText,
+      agent: Schema.optionalKey(agentDeclarationSchema),
+      profile: Schema.optionalKey(Schema.JsonObject),
+      replace_existing: Schema.optionalKey(Schema.Boolean),
+    }),
+    success: taskReservation,
+    error,
+  }),
+  Endpoint.post("confirmReservation", "/api/v1/leases/confirm", {
+    payload: Schema.Struct({
+      reservation_id: optionalText,
+      hold_id: optionalText,
+      agent: Schema.optionalKey(agentDeclarationSchema),
+      profile: Schema.optionalKey(Schema.JsonObject),
+    }),
+    success: packet,
+    error,
+  }),
+  Endpoint.post("cancelReservation", "/api/v1/leases/reservations/:id/cancel", {
+    params,
+    payload: Schema.Struct({}),
+    success: cancelledReservation,
+    error,
   }),
   Endpoint.post("heartbeat", "/api/v1/leases/:id/heartbeat", {
     params, payload: heartbeatInput, success: pulse, error,
@@ -128,6 +180,8 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
   const done = checkedOutput(sourced);
   const linked = checkedOutput(submission);
   const reserved = checkedOutput(reservation);
+  const taskReserved = checkedOutput(taskReservation);
+  const taskCancelled = checkedOutput(cancelledReservation);
   type Body = Record<string, unknown>;
   return {
     next: (person: number, body: Body, rid: string) => attemptSync(() => {
@@ -142,6 +196,19 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
       sweepIfStale(ctx);
       return work(claimTask(ctx, person, body, rid));
     }),
+    reserveTask: (person: number, body: Body, rid: string) => attemptSync(() => {
+      if (!isSchnitzel(person, ctx)) {
+        const maxPerHour = Number((ctx.policy.leases as { reservations?: { max_per_person_per_hour?: unknown } }).reservations?.max_per_person_per_hour ?? 15);
+        limiter.take(`reserve:${person}`, maxPerHour, maxPerHour / 3_600_000, nowMs(), "lease-reservation-rate");
+      }
+      sweepIfStale(ctx);
+      return taskReserved(reserveTask(ctx, person, body, rid));
+    }),
+    confirmReservation: (person: number, body: Body, rid: string) => attemptSync(() => {
+      sweepIfStale(ctx);
+      return work(confirmReservation(ctx, person, body, rid));
+    }),
+    cancelReservation: (person: number, id: string) => attemptSync(() => taskCancelled(cancelReservation(ctx, person, id))),
     heartbeat: (person: number, id: string, body: typeof heartbeatInput.Type, rid: string) => attemptSync(() => {
       settleLease(ctx, id);
       return beat(heartbeat(ctx, person, id, body, rid));
@@ -150,11 +217,48 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
     notes: (person: number, id: string, body: Body, rid: string) => attemptSync(() => posted(postNote(ctx, person, id, body, rid))),
     release: (person: number, id: string, body: Body, rid: string) => attemptSync(() => ended(release(ctx, person, id, body, rid))),
     sourcingDone: (person: number, id: string, rid: string) => attemptSync(() => done(sourcingDone(ctx, person, id, rid))),
-    submit: (person: number, id: string, body: Body, rid: string) => attemptSync(() => {
-      settleLease(ctx, id);
-      const row = leaseRow(ctx, id);
-      if (!row || row.holder !== person) throw notFound("lease");
-      return linked(linkSubmission(ctx, `u${person}`, row, body, rid));
+    submit: Effect.fn("LeaseWrites.submit")(function* (person: number, id: string, body: Body, rid: string) {
+      const lookupPr = yield* attemptSync(() => {
+        settleLease(ctx, id);
+        const row = leaseRow(ctx, id);
+        if (!row || row.holder !== person) throw notFound("lease");
+        if (!ctx.pullReader) return null;
+        const urlPr = prNumberFromUrl(ctx.config.contentRepo, body.pr_url);
+        if (body.pr === undefined && body.pr_url !== undefined && urlPr === null) return null;
+        const pr = body.pr ?? urlPr;
+        if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1 || pr > 10_000_000) return null;
+        if (urlPr !== null && urlPr !== pr) return null;
+        const findingId = typeof body.finding_id === "string" ? body.finding_id : null;
+        const multi = row.kind === "area-review" || row.kind === "lead-research";
+        const closing = typeof body.closing === "boolean" ? body.closing : !(multi && findingId);
+        return needsUnverifiedPrLookup(ctx, row, pr, closing) ? pr : null;
+      });
+      if (lookupPr !== null && ctx.pullReader) {
+        // Issue #36585: if shrincs-gate missed pr.opened and the holder hit the unverified-submissions cap,
+        // verify the PR directly against GitHub before linkSubmission and backfill `prs` when confirmed open.
+        const read = yield* Effect.result(Effect.flatten(Effect.try(() => ctx.pullReader!.pull(lookupPr))));
+        if (Result.isSuccess(read) && read.success !== null && read.success.state === "open") {
+          const authorId = read.success.author_id;
+          if (authorId === undefined || authorId === null || authorId === person) {
+            const nowIso = iso(ctx.now());
+            const author = authorId ?? person;
+            runSqlSync(
+              ctx.db,
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                yield* sql`INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
+                  VALUES (${lookupPr}, ${author}, 'open', NULL, ${id}, ${nowIso})`;
+              }),
+            );
+          }
+        }
+      }
+      return yield* attemptSync(() => {
+        settleLease(ctx, id);
+        const row = leaseRow(ctx, id);
+        if (!row || row.holder !== person) throw notFound("lease");
+        return linked(linkSubmission(ctx, `u${person}`, row, body, rid));
+      });
     }),
     reserve: (person: number, body: Body, rid: string) => attemptSync(() => reserved(reserveIds(ctx, person, body, rid))),
   };
@@ -170,6 +274,9 @@ export const layer = (env: MutationEnv) => HttpApiBuilder.layer(api).pipe(
     return handlers
       .handleRaw("next", () => run((a, b, rid) => service.next(a.person, b, rid)))
       .handleRaw("claim", () => run((a, b, rid) => service.claim(a.person, b, rid)))
+      .handleRaw("reserveTask", () => run((a, b, rid) => service.reserveTask(a.person, b, rid)))
+      .handleRaw("confirmReservation", () => run((a, b, rid) => service.confirmReservation(a.person, b, rid)))
+      .handleRaw("cancelReservation", ({ params: { id } }) => run((a) => service.cancelReservation(a.person, id)))
       .handleRaw("heartbeat", ({ params: { id } }) => run((a, b, rid) => {
         // A nonnumeric field has always meant "not supplied", independently for each counter.
         return service.heartbeat(a.person, id, {

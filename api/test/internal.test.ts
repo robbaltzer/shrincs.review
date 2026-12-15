@@ -137,8 +137,11 @@ describe("reviewed-author-twice-in-30d follows the per-author cap (ADR 0032)", (
     expect((await involvement(env)).get(REVIEWER)).toMatchObject({ involved: true, reasons: expect.arrayContaining(["conflicts-register"]) });
     env.ctx.governance.conflicts.pop();
     // Holder of a lease linked to the PR.
+    // A branch name alone no longer ties another holder's lease to the PR (it is anyone's to choose), so link it
+    // the way a submission does.
     const lease = await claimUnsolicited(env, await contributor(env, REVIEWER, "ring-reviewer"));
     await env.internal("/internal/events", { type: "pr.opened", pr: 88, author: AUTHOR, lease });
+    env.ctx.db.prepare("INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, at, closing) VALUES (?, 88, 'u', 'h', ?, ?, 0)").run(lease, at, at);
     expect((await involvement(env)).get(REVIEWER)).toMatchObject({ involved: true, reasons: expect.arrayContaining(["lease-holder"]) });
     // The author.
     expect((await involvement(env, [AUTHOR])).get(AUTHOR)).toMatchObject({ involved: true, reasons: expect.arrayContaining(["author"]) });
@@ -212,5 +215,30 @@ describe("GET /internal/leases/reassignable", () => {
     env.ctx.db.prepare("UPDATE leases SET reassigned_at = ? WHERE id = ?").run(env.clock.now().toISOString(), ids[0]!);
     const p3 = (await (await env.internal("/internal/leases/reassignable", undefined, { method: "GET" })).json()) as { leases: { id: string }[] };
     expect(p3.leases.map((l) => l.id)).toEqual(ids.slice(1));
+  });
+});
+
+describe("GET /internal/ids/held (issue #36053)", () => {
+  it("requires HMAC, validates holder, and returns all IDs reserved to the person", async () => {
+    const env = makeEnv();
+    expect((await env.app.request("/internal/ids/held?holder=901")).status).toBe(401);
+    expect((await env.internal("/internal/ids/held", undefined, { method: "GET" })).status).toBe(400);
+    expect((await env.internal("/internal/ids/held?holder=abc", undefined, { method: "GET" })).status).toBe(400);
+    expect((await env.internal("/internal/ids/held?holder=0", undefined, { method: "GET" })).status).toBe(400);
+
+    const t1 = await contributor(env, 901, "reserver1");
+    const t2 = await contributor(env, 902, "reserver2");
+
+    const empty = (await (await env.internal("/internal/ids/held?holder=901", undefined, { method: "GET" })).json()) as { holder: number; reserved_ids: string[] };
+    expect(empty).toEqual({ holder: 901, reserved_ids: [] });
+
+    const rTask = (await (await env.req("POST", "/api/v1/ids/reserve", { token: t1, body: { prefix: "TASK" } })).json()) as { ids: string[] };
+    const rLead = (await (await env.req("POST", "/api/v1/ids/reserve", { token: t1, body: { prefix: "LEAD" } })).json()) as { ids: string[] };
+    const rOther = (await (await env.req("POST", "/api/v1/ids/reserve", { token: t2, body: { prefix: "TASK" } })).json()) as { ids: string[] };
+
+    const held1 = (await (await env.internal("/internal/ids/held?holder=901", undefined, { method: "GET" })).json()) as { holder: number; reserved_ids: string[] };
+    expect(held1.holder).toBe(901);
+    expect(held1.reserved_ids).toEqual([rLead.ids[0]!, rTask.ids[0]!].sort());
+    expect(held1.reserved_ids).not.toContain(rOther.ids[0]!);
   });
 });

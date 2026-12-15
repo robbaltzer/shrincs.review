@@ -1,6 +1,6 @@
 // Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 import { applyResult } from "./autoreview.ts";
-import type { LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
+import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -660,9 +660,13 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     case "pr.synchronized": {
       const pr = num(ev.pr, "pr");
       const author = num(ev.author, "author");
-      const lease = typeof ev.lease === "string" ? ev.lease : null;
+      const named = typeof ev.lease === "string" ? ev.lease : null;
       const failing = ev.checks === "failing";
       return tx(ctx.db, () => {
+        // The lease comes from the head branch name, which anyone can choose. Record it only when the PR author
+        // holds it: otherwise a fork PR on `t/<task>/<someone else's lease>` would withhold that task and later let
+        // the sweeper's stale close release the victim's lease.
+        const lease = named && leaseRow(ctx, named)?.holder === author ? named : null;
         // A merged pull request stays merged: a gate run that started before the merge can post its event after
         // `pr.merged`, and that late event must not put the pull request back on the author's attention list, take
         // the task back to awaiting-outcome or reset its intake page (issues 16785, 17658, 20850). GitHub cannot
@@ -685,6 +689,10 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
             yield* sql`INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (${pr}, ${author}, 'open', ${failingSince}, ${lease}, ${now})
               ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
               failing_since = CASE WHEN ${failingFlag} = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END`;
+            // A holder may link a PR number before GitHub has it (linkSubmission skips the author check then). Once
+            // the PR exists, links from anyone but its author are void; dropping them lets the author link it.
+            yield* sql`DELETE FROM submissions WHERE pr = ${pr}
+              AND lease IN (SELECT id FROM leases WHERE holder != ${author})`;
           }),
         );
         const out: Record<string, unknown> = { pr, recorded: true };
@@ -1019,4 +1027,21 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
     reason = "finding-id-not-reserved";
   }
   return { lease: l.id, valid, reason, state: l.state, in_grace: effectiveGrace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved };
+}
+
+/** Issue #36053: IDs reserved to a person under any lease or none (`POST /api/v1/ids/reserve`), for lease-free PRs. */
+export function heldIds(ctx: Ctx, q: { holder?: string }): HeldIdsResult {
+  const holder = Number(q.holder);
+  if (!q.holder || !/^\d+$/.test(q.holder) || !Number.isSafeInteger(holder) || holder <= 0) {
+    throw new ApiError("invalid-input", "holder");
+  }
+  const reserved = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE person = ${holder} ORDER BY id`;
+      return rows.map((r) => r.id);
+    }),
+  );
+  return { holder, reserved_ids: reserved };
 }

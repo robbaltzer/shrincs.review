@@ -1,6 +1,7 @@
 // PR-level checks for the shrincs-gate hygiene handler (pure functions; no GitHub calls).
 // REQ-541 (single commit + trailers), REQ-711 (branch/title/form agreement, §7.2), REQ-563 (path rules),
 // REQ-771 (file sizes), REQ-701/753/755 (platform and approval-gated paths), REQ-1218 (notification lint).
+import { parseFrontMatter } from "./frontmatter.ts";
 import { matchAny, matchGlob } from "./glob.ts";
 import { err, type Issue } from "./issues.ts";
 import { lintNotifications } from "./lint-notify.ts";
@@ -398,10 +399,17 @@ export function allowedGlobs(kind: string, policy: Policy): string[] | undefined
  */
 const ADD_ONLY_RECORD_PREFIXES = ["findings/", "reviews/", "decisions/"];
 
-export function checkPaths(kind: string, files: PrFile[], policy: Policy, ids: { finding?: string; review?: string } = {}): Issue[] {
+/** Globs for a finding's own files. Only a branch that names the finding (t/<task>/<lease>/<FND-id>, a/<FND-id>) may write them. */
+const FINDING_CONTENT_GLOBS = new Set(["findings/FND-*/finding.md", "findings/FND-*/evidence/**"]);
+
+export function checkPaths(
+  kind: string, files: PrFile[], policy: Policy, ids: { finding?: string; review?: string; deliverable?: boolean } = {},
+): Issue[] {
   const globs = allowedGlobs(kind, policy);
   if (!globs) return [err("files", "paths.kind", `no path rule for kind ${kind}`)];
-  const narrowed = globs.map((g) => {
+  // Without this, a t/<task>/<lease> branch could add files under any other contributor's finding.
+  const scoped = ids.deliverable && !ids.finding ? globs.filter((g) => !FINDING_CONTENT_GLOBS.has(g)) : globs;
+  const narrowed = scoped.map((g) => {
     let s = g;
     if (ids.finding) s = s.replaceAll("FND-*", ids.finding);
     if (ids.review) s = s.replaceAll("REV-*", ids.review);
@@ -477,6 +485,45 @@ export interface PrInput {
    * so the PR fails and is treated as a platform PR: only a maintainer can take it.
    */
   filesIncomplete?: boolean;
+  /** Optional text of added/modified files (path → text), for PR-diff front-matter checks (e.g. graveyard.task-required). */
+  contents?: Record<string, string>;
+}
+
+const GENERATED_TASK_RE = /^TASK-9\d{5,}$/;
+const GRAVEYARD_PATH_RE = /^graveyard\/GRV-\d+\.md$/;
+
+/**
+ * Issue #36245: a graveyard record added or modified on a branch targeting a generated task (`TASK-900000+`)
+ * must carry front-matter `task:` matching that task ID. Enforced on the PR diff so legacy merged records stay valid.
+ */
+export function checkGraveyardTaskRequired(
+  branch: BranchInfo | undefined,
+  files: PrFile[],
+  contents: Record<string, string> | undefined,
+): Issue[] {
+  if (!branch?.task || !GENERATED_TASK_RE.test(branch.task) || !contents) return [];
+  const out: Issue[] = [];
+  for (const f of files) {
+    if (f.status === "removed" || !GRAVEYARD_PATH_RE.test(f.path)) continue;
+    const text = contents[f.path];
+    if (text === undefined) continue;
+    let task: unknown;
+    try {
+      task = parseFrontMatter(text, f.path).data.task;
+    } catch {
+      continue; // malformed front matter is reported by schema validation
+    }
+    if (task !== branch.task) {
+      out.push(
+        err(
+          f.path,
+          "graveyard.task-required",
+          `graveyard record for generated task ${branch.task} must set front-matter \`task: ${branch.task}\``,
+        ),
+      );
+    }
+  }
+  return out;
 }
 
 export interface PrCheckResult {
@@ -520,10 +567,11 @@ export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
   const paths = classifyPaths(files, policy);
   issues.push(...checkFileSizes(files, policy, { platformBrand: branch?.kind === "maintainer" && paths.platform.length > 0 }));
   const kind = branch && pathKind(branch, input.taskKind);
-  if (kind) issues.push(...checkPaths(kind, files, policy, { finding: branch?.finding, review: branch?.review }));
+  if (kind) issues.push(...checkPaths(kind, files, policy, { finding: branch?.finding, review: branch?.review, deliverable: branch?.kind === "deliverable" }));
   else if (branch && (branch.kind === "deliverable" || branch.kind === "finding" || branch.kind === "review") && !input.taskKind && !input.taskKindUnverified) {
     issues.push(err("files", "paths.kind", "task kind unknown; cannot apply path rules"));
   }
+  issues.push(...checkGraveyardTaskRequired(branch, files, input.contents));
   return {
     issues,
     branch,

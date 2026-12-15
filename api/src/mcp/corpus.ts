@@ -287,20 +287,27 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
   const derived = deriveAll(repo, { ...defaultContext(ctx.policy, repo, ctx.now()), designation: designationLookup(ctx), escalationClosed: escalationClosedLookup(ctx, repo) });
   const outcomes = new Map(derived.findings.map((o) => [o.id, o]));
 
-  // Bulk-fetch synthetic follow-up tasks and designations in two SQLite queries instead of N+1 per-record queries.
+  // Bulk-fetch synthetic follow-up tasks, repo task states, and designations in three SQLite queries instead of N+1 per-record queries.
   const fuTaskBySubject = new Map<string, { id: string; state: string }>();
   try {
     const rows = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return yield* sql<{ id: string; base_state: string; subject: string }>`
-          SELECT id, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL
+        return yield* sql<{ id: string; base_state: string; subject: string | null; synthetic: number }>`
+          SELECT id, base_state, subject, synthetic FROM tasks WHERE synthetic = 0 OR (synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL)
         `;
       }),
     );
     for (const row of rows) {
-      fuTaskBySubject.set(row.subject, { id: row.id, state: row.base_state });
+      if (row.synthetic === 1 && row.subject) {
+        fuTaskBySubject.set(row.subject, { id: row.id, state: row.base_state });
+      } else if (row.synthetic === 0) {
+        const prevTask = entries.get(row.id);
+        if (prevTask && prevTask.kind === "task" && prevTask.state !== row.base_state) {
+          entries.set(row.id, { ...prevTask, state: row.base_state });
+        }
+      }
     }
   } catch {
     // empty/uninitialized db fallback
@@ -400,6 +407,12 @@ function hasWord(lower: string, tok: string): boolean {
   return false;
 }
 
+/**
+ * Query tokens scored per entry. Each token is a full scan of every entry's text on the shared event loop, and the
+ * MCP tools are unauthenticated: 250 distinct 3-letter words in a `context_pack` question took 6.5 s per call.
+ */
+export const MAX_QUERY_TOKENS = 16;
+
 /** Score an entry against a query token set (title hits weigh 3, other text 1; exact ID match wins). */
 export function score(e: Entry, q: Set<string>, raw: string): number {
   if (raw && e.id.toLowerCase() === raw.toLowerCase()) return 1000;
@@ -407,7 +420,9 @@ export function score(e: Entry, q: Set<string>, raw: string): number {
   const lowerTitle = (e.text.title ?? "").toLowerCase();
   const lowerAll = `${e.id} ${Object.values(e.text).join("\n")}`.toLowerCase();
   let s = 0;
+  let n = 0;
   for (const t of q) {
+    if (++n > MAX_QUERY_TOKENS) break;
     if (lowerTitle && hasWord(lowerTitle, t)) s += 3;
     else if (hasWord(lowerAll, t)) s += 1;
   }

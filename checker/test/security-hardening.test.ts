@@ -9,6 +9,7 @@ import { checkLinks } from "../src/links.ts";
 import { lintNotifications } from "../src/lint-notify.ts";
 import type { CommonFrontMatter, FindingBundle, WebDigestFrontMatter } from "../src/model.ts";
 import { checkPaths, checkTreeEntries } from "../src/pr.ts";
+import { statedLicense } from "../src/lint-quotes.ts";
 import { renderMarkdown } from "../src/render.ts";
 import { validateRecord } from "../src/schema.ts";
 import { COMMIT, common, conRec, emptyRepo, findingData, pinRec, policy, rec, reviewRec } from "./fixtures.ts";
@@ -211,5 +212,96 @@ describe("security hardening (checker)", () => {
         { method: "GET", pathWithQuery: "/internal/leases/reassignable" },
       ),
     ).toEqual({ ok: false, reason: "bad-signature" });
+    expect(
+      verifyInternal(
+        "secret",
+        { timestamp: hdrs["x-shrincs-timestamp"], delivery: hdrs["x-shrincs-delivery"], signature: hdrs["x-shrincs-signature-256"] },
+        "",
+        now,
+        { method: "GET", pathWithQuery: "/internal/people" },
+      ),
+    ).toEqual({ ok: false, reason: "missing-signature-headers" });
+  });
+
+  it("SEC-FM-01: rejects bare CR (\\r) and YAML 1.2 duplicate-key / alias bypasses", () => {
+    expect(() => parseFrontMatter("---\na: 1 #\ra: 2\n---\nbody\n", "cr-comment.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\na: 1\ra: 2\n---\nbody\n", "cr-dup.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\n# comment\rx: &a [1, 2]\ry: [*a, *a]\n---\nbody\n", "cr-alias.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\na: 1\na\t: 2\n---\nbody\n", "tab-key.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\nx:\n  - a : 1\n    a: 2\n---\nbody\n", "seq-space-key.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\nx:\n  - - a: 1\n      a: 2\n---\nbody\n", "nested-seq-key.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\n1: a\n01: b\n---\nbody\n", "num-dup.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\ntrue: a\nTrue: b\n---\nbody\n", "bool-dup.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\nnull: a\n~: b\n---\nbody\n", "null-dup.md")).toThrow(FrontMatterError);
+  });
+
+  it("SEC-SYM-01: filesystem walkers ignore escaping, cyclic, and dangling symlinks across loadRepo, loadCheckout, and validate-cache", async () => {
+    const { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { loadRepo, loadRepoAsync } = await import("../src/loader.ts");
+    const { loadValidatedRepoAsync } = await import("../src/validate-cache.ts");
+    const base = mkdtempSync(join(tmpdir(), "shrincs-sym-sec-"));
+    try {
+      const root = join(base, "repo");
+      const outside = join(base, "outside");
+      mkdirSync(join(root, "graph/concepts"), { recursive: true });
+      mkdirSync(join(root, "baseline"), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      const secretFile = join(outside, "CON-secret.md");
+      writeFileSync(secretFile, "---\nid: CON-secret\ntype: concept\ntitle: Secret\n---\nSecret.\n");
+      const secretCurrent = join(outside, "CURRENT");
+      writeFileSync(secretCurrent, "R99\n");
+      const secretFinding = join(outside, "finding.md");
+      writeFileSync(secretFinding, "---\nid: FND-000001\ntype: finding\ntitle: Secret\n---\nSecret.\n");
+      mkdirSync(join(root, "findings/FND-000001"), { recursive: true });
+      // Escaping file symlink, escaping dir symlink, escaping starting dir, escaping direct reads, cyclic dir symlinks, and dangling symlink
+      symlinkSync(secretFile, join(root, "graph/concepts/CON-secret.md"));
+      symlinkSync(outside, join(root, "graph/concepts/escape-dir"));
+      symlinkSync(outside, join(root, "tasks"));
+      symlinkSync(secretFinding, join(root, "findings/FND-000001/finding.md"));
+      symlinkSync(secretCurrent, join(root, "baseline/CURRENT"));
+      symlinkSync(".", join(root, "graph/concepts/loop-self"));
+      symlinkSync("..", join(root, "graph/concepts/loop-parent"));
+      symlinkSync(join(root, "graph/concepts/does-not-exist.md"), join(root, "graph/concepts/CON-dangling.md"));
+
+      const syncRepo = loadRepo(root, []);
+      expect(syncRepo.nodes.map((n) => n.path)).toEqual([]);
+      expect(syncRepo.findings).toEqual([]);
+      expect(syncRepo.baselineCurrent).toBe("R0");
+
+      const asyncRepo = await loadRepoAsync(root, []);
+      expect(asyncRepo.nodes.map((n) => n.path)).toEqual([]);
+      expect(asyncRepo.findings).toEqual([]);
+      expect(asyncRepo.baselineCurrent).toBe("R0");
+
+      const cached = await loadValidatedRepoAsync(root, policy, [], { env: { SHRINCS_VALIDATE_CACHE: "0" } });
+      expect(cached.repo.nodes.map((n) => n.path)).toEqual([]);
+      expect(cached.repo.findings).toEqual([]);
+      expect(cached.repo.baselineCurrent).toBe("R0");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+it("SEC-R2-01: the stated-license parse is linear and matches the old regex", () => {
+    const old = (a: string) => /Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i.exec(a)?.[1]?.trim();
+    const cases = [
+      "Licensed as stated in that document: MIT.", "Licensed as stated in that document: `CC-BY-4.0`.",
+      "x. Licensed as stated in that document:   Apache-2.0  ", "Licensed as stated in that document: ``", "Licensed as stated in that document:",
+      "Licensed as stated in that document: a`b. Licensed as stated in that document: MIT.", "licensed AS stated in that document:\n BSD \n.",
+      "Licensed as stated in that document: no license.",
+    ];
+    for (const c of cases) expect(statedLicense(c)).toBe(old(c));
+    const t = performance.now();
+    statedLicense(`Licensed as stated in that document:${" ".repeat(50_000)}\`\``);
+    expect(performance.now() - t).toBeLessThan(200);
+  });
+
+  it("SEC-R2-02: a t/<task>/<lease> branch cannot write into a finding; only the finding's own branch can", () => {
+    const evidence = [{ path: "findings/FND-000042/evidence/injected.txt", status: "added" as const }];
+    expect(checkPaths("area-review", evidence, policy, { deliverable: true }).map((i) => i.rule)).toEqual(["paths.not-allowed"]);
+    expect(checkPaths("area-review", [{ path: "findings/FND-000042/finding.md", status: "added" }], policy, { deliverable: true }).map((i) => i.rule)).toEqual(["paths.not-allowed"]);
+    expect(checkPaths("area-review", [{ path: "findings/coverage/COV-x.md", status: "added" }], policy, { deliverable: true })).toEqual([]);
+    expect(checkPaths("area-review", evidence, policy, { finding: "FND-000042" })).toEqual([]);
   });
 });

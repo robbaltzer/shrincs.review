@@ -12,8 +12,9 @@ import type { Policy } from "../../../checker/src/policy.ts";
 import { parseBranch, parsePrForm, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
 import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
+import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
+import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -81,6 +82,8 @@ function reservedFor(r: LeaseVerifyResponse): string[] | undefined {
 export interface TaskApiPort {
   /** GET /internal/leases/verify (HMAC). Throws when the API is unreachable. */
   verifyLease(q: { lease: string; holder: number; finding?: string }): Promise<LeaseVerifyResponse>;
+  /** GET /internal/ids/held (HMAC). Optional for backwards compatibility with older APIs and mocks. */
+  heldIds?(holder: number): Promise<{ holder: number; reserved_ids: string[] }>;
   /** POST /internal/events (HMAC). */
   postEvent(ev: Record<string, unknown>): Promise<void>;
   /** Contributor tier and open PR count, from the API's people/prs tables. Throws when unreachable. */
@@ -122,6 +125,36 @@ export function formLeaseId(value: string | undefined): string | undefined {
 // Preserve the original port error, including BudgetExhaustedError on rechecks.
 function port<A>(call: () => Promise<A>) {
   return Effect.tryPromise({ try: call, catch: error => error });
+}
+
+/** Where a PR comment is posted: record-pr failure feedback, the explanation before a close, or in-place feedback. */
+export type CommentStage = "record-pr-feedback" | "close" | "feedback";
+
+/**
+ * Post a PR comment (best effort). A failed post is logged as `hygiene.comment_failed` and the caller carries on:
+ * a comment is never worth failing the gate, the labels or the close that follows it. Defects still propagate.
+ */
+const commentOrLog = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number, body: string, stage: CommentStage) {
+  if (!deps.github.commentOnPr) return;
+  const comment = deps.github.commentOnPr.bind(deps.github);
+  yield* port(() => comment(pr, body)).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("hygiene.comment_failed").pipe(Effect.annotateLogs({ pr, stage, ...describePortError(error) })),
+    ),
+  );
+});
+
+/** Loggable fields of a port failure: its tag and HTTP status when it has them, and its message. */
+function describePortError(error: unknown): { error_tag?: string; status?: number; phase?: string; error: string } {
+  if (error instanceof HttpPortFailure) return { ...describePortError(error.cause), phase: error.phase };
+  const e = error as { _tag?: unknown; status?: unknown } | null;
+  const tag = typeof e?._tag === "string" ? e._tag : error instanceof Error ? error.name : undefined;
+  const status = typeof e?.status === "number" ? e.status : undefined;
+  return {
+    ...(tag === undefined ? {} : { error_tag: tag }),
+    ...(status === undefined ? {} : { status }),
+    error: error instanceof Error ? error.message : String(error),
+  };
 }
 
 const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, contents: Record<string, string>): Effect.fn.Return<LeaseVerification> {
@@ -236,12 +269,26 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   const authorEffectiveTier: Tier = maintainer && (author.tier === "T0" || author.tier === "T1" || author.tier === "T2") ? "T3" : author.tier;
   const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, authorEffectiveTier]]);
   // Wait for the lease read even if tree resolution fails: no retry should outlive this evaluation.
-  const [lease, tree] = yield* Effect.all([
+  const needsHolderIds = parsedBranch?.kind === "proposal" && deps.api.heldIds !== undefined
+    && unreservedRecordIds(files, contents, new Set()).length > 0;
+  const [lease, held, tree] = yield* Effect.all([
     verify(deps, pr, contents),
+    needsHolderIds
+      ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
+      : Effect.succeed(undefined),
     Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers))),
-  ], { concurrency: 2 });
+  ], { concurrency: 3 });
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
+  let holderReservedIds: string[] | undefined;
+  let heldIdsUnverified = false;
+  if (held !== undefined) {
+    if (Result.isSuccess(held)) {
+      holderReservedIds = held.success.reserved_ids;
+    } else if ((held.failure as { status?: number } | undefined)?.status !== 404) {
+      heldIdsUnverified = true;
+    }
+  }
   const queueHeadChanged = event === "merge_group" && mergeGroupSha !== undefined && gh.queueHeadChanged !== undefined
     ? yield* port(() => gh.queueHeadChanged!(number, mergeGroupSha)) : false;
   const body = pr.body ?? "";
@@ -249,7 +296,9 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     event,
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
     commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
-    contents, ...(baseContents ? { baseContents } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified }, lease, approvals, treeIssues,
+    contents, ...(baseContents ? { baseContents } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
+    ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
+    approvals, treeIssues,
     sameRepository: pr.sameRepository,
     orchestratorBotUserId: deps.orchestratorBotUserId,
     queueHeadChanged,
@@ -359,7 +408,7 @@ export function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promis
   return Effect.runPromise(handleHygieneEffect(event, deps));
 }
 
-const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
+export const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
   if (event.review && REVIEW_REEVALUATE.test(event.kind)) {
     // A maintainer approval (or a dismissal) changes the approvals the gate counts: re-post `shrincs-gate` and the
@@ -406,10 +455,8 @@ const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent,
       res.evaluated.push(prNum);
       if (deps.github.commentOnPr) {
         const body = formatRecordPrCloseComment(prNum, cur.head_sha);
-        yield* Effect.ignore(port(() => deps.github.commentOnPr!(prNum, body)));
+        yield* commentOrLog(deps, prNum, body, "record-pr-feedback");
       }
-      yield* port(() => deps.github.close(prNum, "check-failed"));
-      res.closed.push(prNum);
     }
     return res;
   }
@@ -436,8 +483,6 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
   }
   if (decision.labels.add.length || decision.labels.remove.length) yield* port(() => deps.github.setLabels(pr.number, decision.labels));
   const close = decision.close;
-  // Do not re-close on `pull_request.reopened`: on GitHub, fork contributors fixing a 1-commit PR must reopen first and
-  // then push (`pull_request.synchronize`), because GitHub disables reopening if a branch was force-pushed while closed.
   const shouldClose = Boolean(close) && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND && kind !== "pull_request.reopened" && !pr.draft;
   if (shouldClose && close) {
     if (deps.github.commentOnPr) {
@@ -448,11 +493,32 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
         decision,
         lease: lease.lease,
         leaseActive: lease.status === "active" || lease.status === "grace",
+        closed: true,
       });
-      yield* Effect.ignore(port(() => deps.github.commentOnPr!(pr.number, comment)));
+      // The close goes ahead even when the explanation could not be posted; the failure is logged.
+      yield* commentOrLog(deps, pr.number, comment, "close");
     }
     yield* port(() => deps.github.close(pr.number, close));
     res.closed.push(pr.number);
+  } else if (
+    deps.github.commentOnPr &&
+    decision.conclusion === "failure" &&
+    !pr.draft &&
+    !pr.head_ref.startsWith("m/") &&
+    /^pull_request\.(?:opened|synchronize|edited)$/.test(kind) &&
+    !waitsOnOthers(decision.reasons)
+  ) {
+    // Keep fixable PRs open and post structured remediation feedback so contributors can edit or push in place.
+    const comment = formatGateCloseComment({
+      number: pr.number,
+      headSha: pr.head_sha,
+      branchParsed: parseBranch(pr.head_ref) !== undefined,
+      decision,
+      lease: lease.lease,
+      leaseActive: lease.status === "active" || lease.status === "grace",
+      closed: false,
+    });
+    yield* commentOrLog(deps, pr.number, comment, "feedback");
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
   // `pr` was read from GitHub for this run: when it is no longer open (the webhook waited, and the PR was closed or
